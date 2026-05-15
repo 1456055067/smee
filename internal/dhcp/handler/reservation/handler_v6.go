@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 
 	"github.com/go-logr/logr"
 	"github.com/insomniacslk/dhcp/dhcpv6"
@@ -114,18 +115,19 @@ func (h *Handler) HandleV6(ctx context.Context, conn *ipv6.PacketConn, p data.Pa
 }
 
 // replyBuilder turns an incoming v6 client message into the
-// corresponding response (Advertise or Reply) with Server ID set. A
-// function pointer rather than a switch in `respondV6` keeps the
-// shared "lookup hardware, decide, send" flow free of message-type
-// branching past the initial dispatch.
-type replyBuilder func(in *dhcpv6.Message, serverID dhcpv6.DUID) (*dhcpv6.Message, error)
+// corresponding response (Advertise or Reply). A function pointer
+// rather than a switch in `respondV6` keeps the shared "lookup
+// hardware, decide, send" flow free of message-type branching past
+// the initial dispatch. Modifiers cover Server ID and optional
+// boot-option emission.
+type replyBuilder func(in *dhcpv6.Message, mods ...dhcpv6.Modifier) (*dhcpv6.Message, error)
 
-func buildAdvertise(in *dhcpv6.Message, sid dhcpv6.DUID) (*dhcpv6.Message, error) {
-	return dhcpv6.NewAdvertiseFromSolicit(in, dhcpv6.WithServerID(sid))
+func buildAdvertise(in *dhcpv6.Message, mods ...dhcpv6.Modifier) (*dhcpv6.Message, error) {
+	return dhcpv6.NewAdvertiseFromSolicit(in, mods...)
 }
 
-func buildReply(in *dhcpv6.Message, sid dhcpv6.DUID) (*dhcpv6.Message, error) {
-	return dhcpv6.NewReplyFromMessage(in, dhcpv6.WithServerID(sid))
+func buildReply(in *dhcpv6.Message, mods ...dhcpv6.Modifier) (*dhcpv6.Message, error) {
+	return dhcpv6.NewReplyFromMessage(in, mods...)
 }
 
 // respondV6 is the shared "lookup hardware, decide, build response,
@@ -166,7 +168,30 @@ func (h *Handler) respondV6(
 		return
 	}
 
-	reply, err := build(info.Pkt, h.ServerDUID)
+	// Server ID is always present. Option 59 (Boot File URL) joins
+	// when netboot is enabled and the client passes RFC 5970
+	// validation — same gate the v4 path uses for boot-option
+	// emission. An empty URL means BootURL couldn't construct one
+	// (missing IPXEBinary or no configured server), in which case
+	// we silently omit Option 59 rather than emit a malformed URL.
+	mods := []dhcpv6.Modifier{dhcpv6.WithServerID(h.ServerDUID)}
+	if h.Netboot.Enabled && info.IsNetbootClient == nil {
+		var ipxeScript *url.URL
+		if h.Netboot.IPXEScriptURLV6 != nil {
+			ipxeScript = h.Netboot.IPXEScriptURLV6(info.Pkt)
+		}
+		bootURL := info.BootURL(
+			h.Netboot.UserClass,
+			ipxeScript,
+			h.Netboot.IPXEBinServerHTTP,
+			h.Netboot.IPXEBinServerTFTP.String(),
+		)
+		if bootURL != "" {
+			mods = append(mods, dhcpv6.WithOption(dhcpv6.OptBootFileURL(bootURL)))
+		}
+	}
+
+	reply, err := build(info.Pkt, mods...)
 	if err != nil {
 		log.Error(err, "failed to build v6 response")
 		span.SetStatus(codes.Error, err.Error())

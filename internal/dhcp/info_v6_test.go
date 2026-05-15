@@ -2,6 +2,7 @@ package dhcp
 
 import (
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -122,6 +123,70 @@ func TestIsNetbootClientV6_Errors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Arch Type") {
 		t.Errorf("missing Arch Type error in %q", err.Error())
+	}
+}
+
+func TestInfoV6_BootURL(t *testing.T) {
+	httpBase, _ := url.Parse("http://[fd00::1]:7171/ipxe")
+	scriptURL, _ := url.Parse("http://[fd00::1]:7171/auto.ipxe")
+	mac := mustMAC(t, "02:00:00:00:00:99")
+
+	tests := []struct {
+		name     string
+		info     InfoV6
+		customUC UserClass
+		want     string
+	}{
+		{
+			"http_client_with_mac",
+			InfoV6{ClientType: HTTPClient, IPXEBinary: "ipxe.efi", Mac: mac},
+			"",
+			"http://[fd00::1]:7171/ipxe/02:00:00:00:00:99/ipxe.efi",
+		},
+		{
+			"http_client_no_mac",
+			InfoV6{ClientType: HTTPClient, IPXEBinary: "ipxe.efi"},
+			"",
+			"http://[fd00::1]:7171/ipxe/ipxe.efi",
+		},
+		{
+			"tinkerbell_user_class_returns_script",
+			InfoV6{UserClass: Tinkerbell, IPXEBinary: "ipxe.efi"},
+			"",
+			"http://[fd00::1]:7171/auto.ipxe",
+		},
+		{
+			"custom_user_class_matches_returns_script",
+			InfoV6{UserClass: UserClass("mycorp-ipxe"), IPXEBinary: "ipxe.efi"},
+			UserClass("mycorp-ipxe"),
+			"http://[fd00::1]:7171/auto.ipxe",
+		},
+		{
+			"ipxe_user_class_returns_tftp",
+			InfoV6{UserClass: IPXE, IPXEBinary: "ipxe.efi", Mac: mac},
+			"",
+			"tftp://[fd00::1]:69/02:00:00:00:00:99/ipxe.efi",
+		},
+		{
+			"no_binary_no_url",
+			InfoV6{ClientType: HTTPClient, Mac: mac},
+			"",
+			"",
+		},
+		{
+			"unknown_client_falls_through",
+			InfoV6{IPXEBinary: "ipxe.efi"},
+			"",
+			"ipxe.efi",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.info.BootURL(tc.customUC, scriptURL, httpBase, "[fd00::1]:69")
+			if got != tc.want {
+				t.Errorf("got %q want %q", got, tc.want)
+			}
+		})
 	}
 }
 

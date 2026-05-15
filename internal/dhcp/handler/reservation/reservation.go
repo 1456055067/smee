@@ -58,6 +58,12 @@ type Netboot struct {
 	// IPXEScriptURL is the URL to the IPXE script to use.
 	IPXEScriptURL func(*dhcpv4.DHCPv4) *url.URL
 
+	// IPXEScriptURLV6 is the v6 counterpart of IPXEScriptURL. Kept
+	// as a separate field rather than a generic shape so v4 callers
+	// don't have to reason about v6 packet types, and so the v6
+	// handler can pull the script URL without referencing v4.
+	IPXEScriptURLV6 func(*dhcpv6.Message) *url.URL
+
 	// Enabled is whether to enable sending netboot DHCP options.
 	Enabled bool
 

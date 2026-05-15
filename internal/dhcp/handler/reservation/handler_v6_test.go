@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"net/url"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -246,6 +247,83 @@ func TestHandleV6_Release_NoResponse(t *testing.T) {
 	}))
 	if _, err := runSolicitRoundTrip(t, h, rel); err == nil {
 		t.Fatal("expected no reply to Release; got one")
+	}
+}
+
+func TestHandleV6_AdvertiseHasBootURL_WhenNetbootEnabled(t *testing.T) {
+	mac := mustMACR(t, "02:00:00:00:00:60")
+	httpBase, _ := url.Parse("http://[fd00::1]:7171/ipxe")
+	h := &Handler{
+		Backend: &fakeBackendV6{},
+		Log:     logr.Discard(),
+		Netboot: Netboot{
+			Enabled:           true,
+			IPXEBinServerHTTP: httpBase,
+		},
+	}
+	// Build a Solicit that passes IsNetbootClientV6: HTTPClient vendor
+	// class + Option 61 arch.
+	solicit, err := dhcpv6.NewSolicit(mac,
+		dhcpv6.WithClientID(&dhcpv6.DUIDLL{
+			HWType:        iana.HWTypeEthernet,
+			LinkLayerAddr: mac,
+		}),
+		dhcpv6.WithOption(&dhcpv6.OptVendorClass{
+			EnterpriseNumber: 343,
+			Data:             [][]byte{[]byte("HTTPClient:Arch:00016")},
+		}),
+		dhcpv6.WithArchType(iana.EFI_X86_64_HTTP),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adv, err := runSolicitRoundTrip(t, h, solicit)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	got := adv.Options.BootFileURL()
+	want := "http://[fd00::1]:7171/ipxe/02:00:00:00:00:60/ipxe.efi"
+	if got != want {
+		t.Errorf("BootFileURL: got %q want %q", got, want)
+	}
+}
+
+func TestHandleV6_AdvertiseLacksBootURL_WhenNetbootDisabled(t *testing.T) {
+	// Same client config as the previous test, but Netboot.Enabled=false.
+	// Server should send Advertise without Option 59 so an operator
+	// who hasn't yet configured the boot server doesn't accidentally
+	// hand clients a stale URL.
+	mac := mustMACR(t, "02:00:00:00:00:61")
+	httpBase, _ := url.Parse("http://[fd00::1]:7171/ipxe")
+	h := &Handler{
+		Backend: &fakeBackendV6{},
+		Log:     logr.Discard(),
+		Netboot: Netboot{
+			Enabled:           false,
+			IPXEBinServerHTTP: httpBase,
+		},
+	}
+	solicit, err := dhcpv6.NewSolicit(mac,
+		dhcpv6.WithClientID(&dhcpv6.DUIDLL{
+			HWType:        iana.HWTypeEthernet,
+			LinkLayerAddr: mac,
+		}),
+		dhcpv6.WithOption(&dhcpv6.OptVendorClass{
+			EnterpriseNumber: 343,
+			Data:             [][]byte{[]byte("HTTPClient:Arch:00016")},
+		}),
+		dhcpv6.WithArchType(iana.EFI_X86_64_HTTP),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adv, err := runSolicitRoundTrip(t, h, solicit)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if got := adv.Options.BootFileURL(); got != "" {
+		t.Errorf("expected no BootFileURL with Netboot disabled; got %q", got)
 	}
 }
 

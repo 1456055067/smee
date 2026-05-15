@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
@@ -159,6 +160,70 @@ func clientTypeFromV6(m *dhcpv6.Message) ClientType {
 		}
 	}
 	return ""
+}
+
+// BootURL returns the absolute URL to advertise in DHCPv6 Option 59
+// (OPT_BOOTFILE_URL). Parallel to v4's Info.Bootfile but URL-only —
+// DHCPv6 has no equivalent of the v4 `siaddr` + `file` split, so all
+// transport choice happens in the URL scheme itself (http://, tftp://).
+//
+// Selection mirrors the v4 path's case ordering so dual-stack
+// deployments emit consistent boot targets:
+//
+//  1. UserClass == Tinkerbell OR a configured custom UserClass — the
+//     client has already chained into our iPXE; return ipxeScript.
+//     Without this branch the client loops indefinitely.
+//  2. ClientType == HTTPClient — modern UEFI firmware doing HTTP Boot
+//     v6. Return `ipxeHTTPBinServer/<mac>/<binary>` so each NIC gets
+//     a stable URL even on multi-homed clients.
+//  3. UserClass == IPXE — older iPXE asking for the script via TFTP.
+//     Synthesize a tftp:// URL pointing at the configured TFTP server.
+//  4. Default — return just the IPXEBinary path. Used when none of the
+//     above identify the client; callers usually combine this with a
+//     pre-configured base URL.
+//
+// Returns the empty string when no URL can be constructed (no
+// IPXEBinary and no script configured). Callers should treat empty
+// as "don't include Option 59" rather than emitting a malformed URL.
+func (i InfoV6) BootURL(customUC UserClass, ipxeScript, ipxeHTTPBinServer *url.URL, ipxeTFTPBinServer string) string {
+	// Branch 1: client has already chained into our iPXE — point it
+	// at the script so it doesn't bootloop. customUC lets operators
+	// flag their fork of our iPXE under a private UserClass.
+	if i.UserClass == Tinkerbell || (customUC != "" && i.UserClass == customUC) {
+		if ipxeScript != nil {
+			return ipxeScript.String()
+		}
+		return i.IPXEBinary
+	}
+	// Branch 2: UEFI HTTP Boot v6 client asking for the iPXE binary.
+	if i.ClientType == HTTPClient {
+		return i.joinBootPath(ipxeHTTPBinServer)
+	}
+	// Branch 3: legacy iPXE asking via TFTP. Synthesize the tftp://
+	// base on demand; configuration carries just the host:port.
+	if i.UserClass == IPXE && ipxeTFTPBinServer != "" {
+		base := &url.URL{Scheme: "tftp", Host: ipxeTFTPBinServer}
+		return i.joinBootPath(base)
+	}
+	// Fall-through: bare binary name. Useful only when the deploy
+	// has a default boot-server URL the firmware combines with this
+	// relative path — most modern firmware needs a fully-qualified
+	// URL, so this branch is essentially "we don't know enough yet".
+	return i.IPXEBinary
+}
+
+// joinBootPath appends `<mac>/<binary>` (or just `<binary>` for clients
+// with no DUID-borne MAC) to base. Returns "" when there's no IPXEBinary
+// to point at — callers treat empty as "don't include Option 59".
+func (i InfoV6) joinBootPath(base *url.URL) string {
+	if base == nil || i.IPXEBinary == "" {
+		return ""
+	}
+	parts := []string{i.IPXEBinary}
+	if i.Mac != nil {
+		parts = append([]string{i.Mac.String()}, parts...)
+	}
+	return base.JoinPath(parts...).String()
 }
 
 // IsNetbootClientV6 returns nil if pkt is a valid DHCPv6 netboot
