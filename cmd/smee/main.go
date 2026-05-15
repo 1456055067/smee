@@ -20,8 +20,10 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/dhcpv4/server4"
+	"github.com/insomniacslk/dhcp/dhcpv6"
 	"github.com/tinkerbell/ipxedust"
 	"github.com/tinkerbell/ipxedust/ihttp"
+	"github.com/tinkerbell/smee/internal/dhcp"
 	"github.com/tinkerbell/smee/internal/dhcp/handler"
 	"github.com/tinkerbell/smee/internal/dhcp/handler/proxy"
 	"github.com/tinkerbell/smee/internal/dhcp/handler/reservation"
@@ -58,6 +60,7 @@ type config struct {
 	ipxeHTTPBinary ipxeHTTPBinary
 	ipxeHTTPScript ipxeHTTPScript
 	dhcp           dhcpConfig
+	dhcpv6         dhcpv6Config
 	iso            isoConfig
 
 	// loglevel is the log level for smee.
@@ -113,6 +116,20 @@ type dhcpConfig struct {
 	httpIpxeBinaryURL urlBuilder
 	httpIpxeScript    httpIpxeScript
 	httpIpxeScriptURL string
+}
+
+// dhcpv6Config carries the v6-side knobs for the DHCPv6 listener.
+// Kept separate from dhcpConfig because the v6 path doesn't share the
+// v4 packet-IP / TFTP / option-54 concepts — DHCPv6 has no `siaddr`,
+// no `dhcp-ip-for-packet`, and (for our reservation handler) the boot
+// URL goes into Option 59 directly. Everything that IS shared (the
+// HTTP iPXE binary URL, the HTTP iPXE script URL, the backend) is
+// reused from the existing dhcpConfig fields rather than duplicated
+// here.
+type dhcpv6Config struct {
+	enabled       bool
+	bindAddr      string // listen address; defaults to "[::]:547"
+	bindInterface string // interface name; "" → unspecified
 }
 
 type urlBuilder struct {
@@ -295,12 +312,14 @@ func main() {
 	}
 
 	// dhcp serving
+	var dhcpHandler server.Handler
 	if cfg.dhcp.enabled {
 		dh, err := cfg.dhcpHandler(ctx, log)
 		if err != nil {
 			log.Error(err, "failed to create dhcp listener")
 			panic(fmt.Errorf("failed to create dhcp listener: %w", err))
 		}
+		dhcpHandler = dh
 		log.Info("starting dhcp server", "bind_addr", cfg.dhcp.bindAddr)
 		g.Go(func() error {
 			bindAddr, err := netip.ParseAddrPort(cfg.dhcp.bindAddr)
@@ -316,6 +335,35 @@ func main() {
 
 			return ds.Serve(ctx)
 		})
+	}
+
+	// dhcpv6 serving — experimental. Only wires up when the operator
+	// opts in via -dhcp-v6-enabled AND the v4 handler instance also
+	// implements server.HandlerV6. Today that means reservation mode
+	// (proxy/auto-proxy v6 are follow-up work — RFC 5970 proxy DHCPv6
+	// has subtle giaddr/relay semantics that warrant a separate pass).
+	if cfg.dhcpv6.enabled {
+		v6h, ok := dhcpHandler.(server.HandlerV6)
+		switch {
+		case dhcpHandler == nil:
+			log.Info("dhcpv6 enabled but v4 dhcp handler not initialized; v6 listener will not start")
+		case !ok:
+			log.Info("dhcpv6 enabled but the configured v4 handler does not implement HandlerV6 (only reservation mode is supported for v6 today); v6 listener will not start", "mode", cfg.dhcp.mode)
+		default:
+			log.Info("starting dhcpv6 server", "bind_addr", cfg.dhcpv6.bindAddr, "iface", cfg.dhcpv6.bindInterface)
+			g.Go(func() error {
+				bindAddr, err := net.ResolveUDPAddr("udp6", cfg.dhcpv6.bindAddr)
+				if err != nil {
+					return fmt.Errorf("invalid -dhcp-v6-addr: %w", err)
+				}
+				sv6, err := server.NewServerV6(cfg.dhcpv6.bindInterface, bindAddr, v6h)
+				if err != nil {
+					return fmt.Errorf("failed to create dhcpv6 listener: %w", err)
+				}
+				sv6.Logger = log
+				return sv6.Serve(ctx)
+			})
+		}
 	}
 
 	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
@@ -429,6 +477,28 @@ func (c *config) dhcpHandler(ctx context.Context, log logr.Logger) (server.Handl
 			return &u
 		}
 	}
+	// v6 counterpart of ipxeScript. Same script URL, same optional
+	// MAC injection — only the source of the MAC differs (DUID-LL/LLT
+	// rather than the v4 ClientHWAddr field). Reuses dhcp.MacFromDUID
+	// so the extraction logic stays in one place.
+	ipxeScriptV6 := func(*dhcpv6.Message) *url.URL {
+		return httpScriptURL
+	}
+	if c.dhcp.httpIpxeScript.injectMacAddress {
+		ipxeScriptV6 = func(m *dhcpv6.Message) *url.URL {
+			u := *httpScriptURL
+			mac := dhcp.MacFromDUID(m)
+			if mac == nil {
+				// No DUID-borne MAC (DUID-EN / DUID-UUID) — fall
+				// back to the un-prefixed URL rather than emitting
+				// something nonsensical like ".../auto.ipxe".
+				return &u
+			}
+			p := path.Base(u.Path)
+			u.Path = path.Join(path.Dir(u.Path), mac.String(), p)
+			return &u
+		}
+	}
 	backend, err := c.backend(ctx, log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create backend: %w", err)
@@ -448,6 +518,7 @@ func (c *config) dhcpHandler(ctx context.Context, log logr.Logger) (server.Handl
 				IPXEBinServerTFTP: tftpIP,
 				IPXEBinServerHTTP: httpBinaryURL,
 				IPXEScriptURL:     ipxeScript,
+				IPXEScriptURLV6:   ipxeScriptV6,
 				Enabled:           true,
 			},
 			OTELEnabled: true,

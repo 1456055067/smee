@@ -153,6 +153,19 @@ func otelFlags(c *config, fs *flag.FlagSet) {
 	fs.BoolVar(&c.otel.insecure, "otel-insecure", true, "[otel] OpenTelemetry collector insecure")
 }
 
+// dhcpv6Flags registers the DHCPv6 listener knobs. Defaults are
+// disabled so existing v4-only deployments don't pick up a v6 listener
+// from a Smee upgrade; operators opt in via -dhcp-v6-enabled.
+//
+// The v6 listener reuses the existing -dhcp-http-ipxe-* settings for
+// boot URLs. v6 clients are served the same iPXE binaries / scripts
+// as v4 clients — only the DHCP transport differs.
+func dhcpv6Flags(c *config, fs *flag.FlagSet) {
+	fs.BoolVar(&c.dhcpv6.enabled, "dhcp-v6-enabled", false, "[dhcpv6] enable DHCPv6 server (experimental)")
+	fs.StringVar(&c.dhcpv6.bindAddr, "dhcp-v6-addr", "[::]:547", "[dhcpv6] local IPv6 address:port to listen on")
+	fs.StringVar(&c.dhcpv6.bindInterface, "dhcp-v6-iface", "", "[dhcpv6] interface to bind to for DHCPv6 (required when binding the well-known multicast address)")
+}
+
 func isoFlags(c *config, fs *flag.FlagSet) {
 	fs.BoolVar(&c.iso.enabled, "iso-enabled", false, "[iso] enable patching an OSIE ISO")
 	fs.StringVar(&c.iso.url, "iso-url", "", "[iso] an ISO source URL target for patching")
@@ -163,6 +176,7 @@ func isoFlags(c *config, fs *flag.FlagSet) {
 func setFlags(c *config, fs *flag.FlagSet) {
 	fs.StringVar(&c.logLevel, "log-level", "info", "log level (debug, info)")
 	dhcpFlags(c, fs)
+	dhcpv6Flags(c, fs)
 	tftpFlags(c, fs)
 	ipxeHTTPBinaryFlags(c, fs)
 	ipxeHTTPScriptFlags(c, fs)

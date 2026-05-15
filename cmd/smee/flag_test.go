@@ -56,6 +56,13 @@ func TestParser(t *testing.T) {
 				injectMacAddress: true,
 			},
 		},
+		dhcpv6: dhcpv6Config{
+			// Defaults are off by design: v6 is experimental and we
+			// don't want an existing v4-only deploy to gain a v6
+			// listener on upgrade. Operators opt in via -dhcp-v6-enabled.
+			enabled:  false,
+			bindAddr: "[::]:547",
+		},
 		iso: isoConfig{
 			enabled:     true,
 			url:         "http://10.10.10.10:8787/hook.iso",
@@ -95,6 +102,7 @@ func TestParser(t *testing.T) {
 		cmp.AllowUnexported(ipxeHTTPBinary{}),
 		cmp.AllowUnexported(ipxeHTTPScript{}),
 		cmp.AllowUnexported(dhcpConfig{}),
+		cmp.AllowUnexported(dhcpv6Config{}),
 		cmp.AllowUnexported(dhcpBackends{}),
 		cmp.AllowUnexported(httpIpxeScript{}),
 		cmp.AllowUnexported(isoConfig{}),
@@ -141,6 +149,9 @@ FLAGS
   -dhcp-syslog-ip                     [dhcp] Syslog server IP address to use in DHCP packets (opt 7) (default "%[1]v")
   -dhcp-tftp-ip                       [dhcp] TFTP server IP address to use in DHCP packets (opt 66, etc) (default "%[1]v")
   -dhcp-tftp-port                     [dhcp] TFTP server port to use in DHCP packets (opt 66, etc) (default "69")
+  -dhcp-v6-addr                       [dhcpv6] local IPv6 address:port to listen on (default "[::]:547")
+  -dhcp-v6-enabled                    [dhcpv6] enable DHCPv6 server (experimental) (default "false")
+  -dhcp-v6-iface                      [dhcpv6] interface to bind to for DHCPv6 (required when binding the well-known multicast address)
   -extra-kernel-args                  [http] extra set of kernel args (k=v k=v) that are appended to the kernel cmdline iPXE script
   -http-addr                          [http] local IP to listen on for iPXE HTTP script requests (default "%[1]v")
   -http-ipxe-binary-enabled           [http] enable iPXE HTTP binary server (default "true")
