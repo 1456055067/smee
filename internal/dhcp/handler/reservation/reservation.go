@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/insomniacslk/dhcp/dhcpv6"
 	"github.com/tinkerbell/smee/internal/dhcp"
 	"github.com/tinkerbell/smee/internal/dhcp/handler"
 )
@@ -36,6 +37,14 @@ type Handler struct {
 
 	// SyslogAddr is the address to send syslog messages to. DHCP Option 7.
 	SyslogAddr netip.Addr
+
+	// ServerDUID is the Server Identifier (DHCPv6 Option 2) included
+	// in every v6 response. When nil, HandleV6's setDefaultsV6 fills
+	// in a synthetic placeholder so unit tests don't have to. Production
+	// deployments should set this to a stable DUID-LL derived from the
+	// listening interface so clients can correlate state across
+	// transactions.
+	ServerDUID dhcpv6.DUID
 }
 
 // Netboot holds the netboot configuration details used in running a DHCP server.
