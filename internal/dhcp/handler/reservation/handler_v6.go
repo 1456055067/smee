@@ -95,32 +95,57 @@ func (h *Handler) HandleV6(ctx context.Context, conn *ipv6.PacketConn, p data.Pa
 
 	switch info.Pkt.MessageType {
 	case dhcpv6.MessageTypeSolicit:
-		h.serveSolicit(ctx, conn, p, info, log, span)
+		h.respondV6(ctx, conn, p, info, log, span, buildAdvertise)
+	case dhcpv6.MessageTypeRequest:
+		h.respondV6(ctx, conn, p, info, log, span, buildReply)
+	case dhcpv6.MessageTypeRelease:
+		// Reservations are static; a Release carries no state to drop.
+		// Match the v4 path's no-op-on-release behaviour for clarity.
+		log.Info("received DHCPv6 Release; no response required (reservations are static)")
+		span.SetStatus(codes.Ok, "received Release, no response required")
 	default:
-		// Request/Renew/Rebind/Release/etc — out of scope for this
-		// sub-commit. Drop quietly so we don't accidentally short-
-		// circuit a v4 + v6 dual-stack node by replying with an
-		// error.
+		// Renew/Rebind/Confirm/InformationRequest — recognised by
+		// the protocol but not part of the netboot fast-path we
+		// implement. Drop quietly so we don't accidentally short-
+		// circuit a v4 + v6 dual-stack node by replying with an error.
 		log.Info("v6 message type not yet handled; ignoring")
 		span.SetStatus(codes.Ok, "v6 message type not yet handled")
 	}
 }
 
-// serveSolicit handles Solicit by looking up the client's reservation
-// and emitting an Advertise. Backend lookup is MAC-keyed for now —
-// when the DUID has no link-layer address (DUID-EN, DUID-UUID) we drop
-// the message rather than synthesize a response. DUID-keyed lookup is
-// a follow-up that requires a backend-API change.
-func (h *Handler) serveSolicit(
+// replyBuilder turns an incoming v6 client message into the
+// corresponding response (Advertise or Reply) with Server ID set. A
+// function pointer rather than a switch in `respondV6` keeps the
+// shared "lookup hardware, decide, send" flow free of message-type
+// branching past the initial dispatch.
+type replyBuilder func(in *dhcpv6.Message, serverID dhcpv6.DUID) (*dhcpv6.Message, error)
+
+func buildAdvertise(in *dhcpv6.Message, sid dhcpv6.DUID) (*dhcpv6.Message, error) {
+	return dhcpv6.NewAdvertiseFromSolicit(in, dhcpv6.WithServerID(sid))
+}
+
+func buildReply(in *dhcpv6.Message, sid dhcpv6.DUID) (*dhcpv6.Message, error) {
+	return dhcpv6.NewReplyFromMessage(in, dhcpv6.WithServerID(sid))
+}
+
+// respondV6 is the shared "lookup hardware, decide, build response,
+// send" flow used by both Solicit→Advertise and Request→Reply. The
+// only thing that differs between those paths is which response
+// message we construct — passed in as `build`.
+//
+// Backend lookup is MAC-keyed for now; DUID-keyed lookup is a
+// follow-up requiring a BackendReader-API change.
+func (h *Handler) respondV6(
 	ctx context.Context,
 	conn *ipv6.PacketConn,
 	p data.PacketV6,
 	info dhcp.InfoV6,
 	log logr.Logger,
 	span trace.Span,
+	build replyBuilder,
 ) {
 	if info.Mac == nil {
-		log.Info("v6 Solicit has no MAC-bearing DUID; dropping (DUID-keyed lookup not yet implemented)")
+		log.Info("v6 message has no MAC-bearing DUID; dropping (DUID-keyed lookup not yet implemented)")
 		span.SetStatus(codes.Ok, "no MAC available; dropped")
 		return
 	}
@@ -141,11 +166,9 @@ func (h *Handler) serveSolicit(
 		return
 	}
 
-	adv, err := dhcpv6.NewAdvertiseFromSolicit(info.Pkt,
-		dhcpv6.WithServerID(h.ServerDUID),
-	)
+	reply, err := build(info.Pkt, h.ServerDUID)
 	if err != nil {
-		log.Error(err, "failed to build Advertise")
+		log.Error(err, "failed to build v6 response")
 		span.SetStatus(codes.Error, err.Error())
 		return
 	}
@@ -154,13 +177,13 @@ func (h *Handler) serveSolicit(
 	if p.Md != nil {
 		cm.IfIndex = p.Md.IfIndex
 	}
-	if _, err := conn.WriteTo(adv.ToBytes(), cm, p.Peer); err != nil {
-		log.Error(err, "failed to send Advertise")
+	if _, err := conn.WriteTo(reply.ToBytes(), cm, p.Peer); err != nil {
+		log.Error(err, "failed to send v6 response")
 		span.SetStatus(codes.Error, err.Error())
 		return
 	}
-	log.Info("sent DHCPv6 Advertise")
-	span.SetStatus(codes.Ok, "sent DHCPv6 Advertise")
+	log.Info("sent DHCPv6 response", "reply", reply.MessageType.String())
+	span.SetStatus(codes.Ok, "sent DHCPv6 response")
 }
 
 // macString is a small helper so log lines stay readable when Mac is

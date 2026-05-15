@@ -179,6 +179,76 @@ func TestHandleV6_NoMACBearingDUID_DropsSilently(t *testing.T) {
 	}
 }
 
+// buildRequest crafts a DHCPv6 Request directly (skipping the Solicit/
+// Advertise round-trip) so a unit test can target Request→Reply in
+// isolation. Real clients always discover us via Solicit first; the
+// full chained flow gets its own integration test once Hook OS
+// brings up a v6 client harness.
+func buildRequest(t *testing.T, mac net.HardwareAddr) *dhcpv6.Message {
+	t.Helper()
+	m, err := dhcpv6.NewMessage()
+	if err != nil {
+		t.Fatalf("NewMessage: %v", err)
+	}
+	m.MessageType = dhcpv6.MessageTypeRequest
+	m.AddOption(dhcpv6.OptClientID(&dhcpv6.DUIDLL{
+		HWType:        iana.HWTypeEthernet,
+		LinkLayerAddr: mac,
+	}))
+	m.AddOption(dhcpv6.OptServerID(&dhcpv6.DUIDLL{
+		HWType:        iana.HWTypeEthernet,
+		LinkLayerAddr: net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}))
+	m.AddOption(dhcpv6.OptClientArchType(iana.EFI_X86_64_HTTP))
+	return m
+}
+
+func TestHandleV6_RequestProducesReply(t *testing.T) {
+	mac := mustMACR(t, "02:00:00:00:00:50")
+	h := &Handler{
+		Backend: &fakeBackendV6{},
+		Log:     logr.Discard(),
+	}
+	req := buildRequest(t, mac)
+
+	reply, err := runSolicitRoundTrip(t, h, req)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if reply.MessageType != dhcpv6.MessageTypeReply {
+		t.Fatalf("expected Reply, got %s", reply.MessageType)
+	}
+	if reply.TransactionID != req.TransactionID {
+		t.Errorf("xid mismatch: got %v want %v", reply.TransactionID, req.TransactionID)
+	}
+	if reply.Options.ClientID() == nil {
+		t.Error("Reply missing Client ID")
+	}
+	if reply.Options.ServerID() == nil {
+		t.Error("Reply missing Server ID")
+	}
+}
+
+func TestHandleV6_Release_NoResponse(t *testing.T) {
+	mac := mustMACR(t, "02:00:00:00:00:51")
+	h := &Handler{
+		Backend: &fakeBackendV6{},
+		Log:     logr.Discard(),
+	}
+	rel, err := dhcpv6.NewMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel.MessageType = dhcpv6.MessageTypeRelease
+	rel.AddOption(dhcpv6.OptClientID(&dhcpv6.DUIDLL{
+		HWType:        iana.HWTypeEthernet,
+		LinkLayerAddr: mac,
+	}))
+	if _, err := runSolicitRoundTrip(t, h, rel); err == nil {
+		t.Fatal("expected no reply to Release; got one")
+	}
+}
+
 func TestHandleV6_HardwareNotFound_DropsSilently(t *testing.T) {
 	mac := mustMACR(t, "02:00:00:00:00:44")
 	h := &Handler{
